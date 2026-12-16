@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LearnedLeague Results Schedule Autofill",
-  "version": "1.0.0",
-  "description": "Fills blank Result/Record/Rank cells after MD1 (MD2–MD25) in LL player pages using current rundle standings.",
+  "version": "1.0.1",
+  "description": "Fills upcoming LearnedLeague matches with opponent stats and projects your final record and rundle standing.",
   "permissions": ["scripting"],
   "host_permissions": [
     "https://learnedleague.com/*",

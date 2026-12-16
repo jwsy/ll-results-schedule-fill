@@ -4,13 +4,14 @@
 
 - On LearnedLeague player profile pages, this extension fetches the player’s current rundle standings to project outcomes for future matches.
 - It fills any blank cells in the “LL* Results” table for Match Days 2 through 25 with the following projected stats:
-  - **Result**: A projection based on a detailed statistical comparison. The cell displays `OEPAA⋅PEPAA`, representing the **Opponent's Expected Points Against, Adjusted** and **Player's Expected Points Against, Adjusted**. The cell is shaded red on the left if the opponent is favored and green on the right if the player is favored.
+  - **Result**: A projection based on a detailed statistical comparison. The cell displays `OEPAA⋅PEPAA` between the two players’ flags, representing the **Opponent's Expected Points Against, Adjusted** and **Player's Expected Points Against, Adjusted**. The cell is shaded red on the left if the opponent is favored and green on the right if the player is favored.
   - A tooltip on this cell provides a full breakdown of the calculation:
       - `PEPA`/`OEPA`: Player/Opponent Expected Points Against.
       - `PEPAA`/`OEPAA`: The values above, adjusted for the number of games the opponent has played.
       - The raw TCA and PCAA values for both the player and the opponent.
-  - **Record**: The opponent’s current `W-L-T` record.
-  - **Rank**: The opponent’s current rank in the rundle.
+  - **W/L column**: The projected outcome (W/T/L) and the player’s win probability, with a red fill from the left for the chance of losing and a green fill from the right for the chance of winning. The gap between them is the chance of a tie.
+  - **Record**: The player’s expected record after that match day: their last real record plus the predicted results.
+  - **Rank**: The player’s expected rank after that match day, if every match in the rundle goes to its favorite. Simulated odds are in the tooltip.
 
 ## Scope and behavior
 
@@ -29,3 +30,7 @@
 - Name normalization handles non-breaking spaces and minor spacing differences; if an opponent's name can’t be matched in the standings, the row remains unchanged.
 - If LearnedLeague changes its site layout, the extension may need to be updated.
 
+
+## Release notes
+
+See [CHANGELOG.md](CHANGELOG.md).

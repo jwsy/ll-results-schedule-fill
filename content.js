@@ -82,6 +82,11 @@
     return null;
   }
 
+  function profileId(href) {
+    const m = (href || "").match(/profiles\.php\?(\d+)/);
+    return m ? m[1] : null;
+  }
+
   // Helper: slice before first dot for truncation-aware comparison
   function sliceBeforeDot(s) {
     const idx = s.indexOf(".");
@@ -114,7 +119,8 @@
         l: headers.indexOf("L"),
         t: headers.indexOf("T"),
         tca: headers.indexOf("TCA"),
-        pcaa: headers.indexOf("PCAA")
+        pcaa: headers.indexOf("PCAA"),
+        mpd: headers.indexOf("MPD")
       };
       const hasEssentials = idx.player >= 0 && idx.w >= 0 && idx.l >= 0 && idx.t >= 0 && idx.tca >= 0 && idx.pcaa >= 0;
       if (!hasEssentials) continue;
@@ -127,7 +133,8 @@
         l: idx.l,
         t: idx.t,
         tca: idx.tca,
-        pcaa: idx.pcaa
+        pcaa: idx.pcaa,
+        mpd: idx.mpd
       };
       break;
     }
@@ -165,7 +172,15 @@
       if ([w, l, t].some(n => Number.isNaN(n)) || Number.isNaN(tca) || Number.isNaN(pcaa)) return;
 
       const record = `${w}-${l}-${t}`;
-      const payload = { tca, pcaa, w, l, t, record, rank: rankText || String(idx + 1) };
+      const mpd = col.mpd >= 0
+        ? parseInt(clean(cells[col.mpd]?.textContent || "").replace(/[−–]/g, "-"), 10)
+        : NaN;
+      const id = profileId(playerCell?.querySelector("a")?.getAttribute("href"));
+      const payload = {
+        id, name: playerName, flag: playerCell?.querySelector("img")?.getAttribute("src") || null, tca, pcaa, w, l, t, record,
+        mpd: Number.isNaN(mpd) ? 0 : mpd,
+        rank: rankText || String(idx + 1)
+      };
 
       // Store canonical standings display name exactly (case/punctuation preserved)
       map.set(playerName, payload);
@@ -182,23 +197,178 @@
     return Number.isFinite(num) ? num : null;
   }
 
-  // Shade halves using a gradient: left red, right green
+  // Projected score background: dot matrix layered over the favorite's half
+  // shading (left red if the opponent is favored, right green if the player is).
   function applyHalfShade(cell, leftRed, rightGreen) {
-    if (!leftRed && !rightGreen) {
-      cell.style.background = "";
-      return;
-    }
+    cell.style.cssText += DOT_MATRIX;
+    cell.style.textAlign = "center";
+    if (!leftRed && !rightGreen) return;
     const leftColor = leftRed ? "rgba(255, 0, 0, 0.15)" : "transparent";
     const rightColor = rightGreen ? "rgba(0, 128, 0, 0.15)" : "transparent";
-    cell.style.backgroundImage = `linear-gradient(to right, ${leftColor} 50%, ${rightColor} 50%)`;
-    cell.style.backgroundSize = "100% 100%";
-    cell.style.backgroundRepeat = "no-repeat";
-    cell.style.textAlign = "center";
+    cell.style.backgroundImage = `${DOT_IMAGE}, linear-gradient(to right, ${leftColor} 50%, ${rightColor} 50%)`;
+    cell.style.backgroundSize = "4px 4px, 100% 100%";
+    cell.style.backgroundRepeat = "repeat, no-repeat";
   }
 
-  function fillResults(resultsTable, standingsMap, playerTCA, playerPCAA) {
+  // Typical game-to-game spread of match points; replaced by the calibrated
+  // value once the season projection has run.
+  const DEFAULT_SD = 1.8;
+  const MAX_MATCH_POINTS = 18;
+
+  function normalCdf(z) {
+    const x = Math.abs(z) / Math.SQRT2;
+    const t = 1 / (1 + 0.3275911 * x);
+    const poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    const erf = 1 - poly * Math.exp(-x * x);
+    return z < 0 ? (1 - erf) / 2 : (1 + erf) / 2;
+  }
+
+  // Exact outcome odds for the distribution samplePoints() draws from.
+  function matchOdds(mu, oppMu, sd) {
+    const pmf = (m) => Array.from({ length: MAX_MATCH_POINTS + 1 }, (_, k) =>
+      (k === MAX_MATCH_POINTS ? 1 : normalCdf((k + 0.5 - m) / sd)) -
+      (k === 0 ? 0 : normalCdf((k - 0.5 - m) / sd)));
+    const a = pmf(mu), b = pmf(oppMu);
+    let win = 0, tie = 0, below = 0;
+    a.forEach((p, k) => { win += p * below; tie += p * b[k]; below += b[k]; });
+    return { win, tie, loss: Math.max(0, 1 - win - tie) };
+  }
+
+  // Our own tooltip, since the delay on native `title` tooltips can't be changed.
+  const TOOLTIP_DELAY_MS = 150;
+
+  function setTip(el, text) {
+    el.removeAttribute("title");
+    el.dataset.llafTip = text;
+  }
+
+  function installTooltips(root) {
+    const tip = document.createElement("div");
+    tip.style.cssText =
+      "position:fixed;display:none;z-index:10000;pointer-events:none;" +
+      "padding:6px 8px;border-radius:4px;background:#222;color:#fff;" +
+      "font:12px/1.4 sans-serif;text-align:left;white-space:pre-line;" +
+      "max-width:340px;box-shadow:0 2px 6px rgba(0,0,0,0.25);";
+    document.body.appendChild(tip);
+    let timer = null, current = null;
+
+    const hide = () => {
+      clearTimeout(timer);
+      current = null;
+      tip.style.display = "none";
+    };
+    const show = (el) => {
+      tip.textContent = el.dataset.llafTip;
+      tip.style.left = tip.style.top = "0";
+      tip.style.display = "block";
+      const r = el.getBoundingClientRect();
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+      const left = Math.max(4, Math.min(r.left + r.width / 2 - w / 2, vw - w - 4));
+      const top = r.bottom + 4 + h > vh && r.top - 4 - h >= 0 ? r.top - 4 - h : r.bottom + 4;
+      tip.style.left = `${left}px`;
+      tip.style.top = `${top}px`;
+    };
+
+    root.addEventListener("mouseover", (e) => {
+      const el = e.target.closest("[data-llaf-tip]");
+      if (el === current) return;
+      hide();
+      if (!el) return;
+      current = el;
+      timer = setTimeout(() => show(el), TOOLTIP_DELAY_MS);
+    });
+    root.addEventListener("mouseleave", hide);
+    window.addEventListener("scroll", hide, true);
+  }
+
+  // LL's own colors and weights for the W, L and T result letters.
+  const OUTCOME_STYLES = {
+    W: { color: "rgb(0,100,0)", weight: "700" },
+    L: { color: "rgb(153,0,0)", weight: "700" },
+    T: { color: "rgb(25,25,112)", weight: "400" }
+  };
+
+  // Projected outcome and win % in the W/L column. L red fills from the left
+  // for the chance of losing, W green fills from the right for the chance of
+  // winning, and the gap between them is the chance of a tie.
+  function renderOdds(cell, odds, edge, title) {
+    const outcome = Math.abs(edge) < 1e-9 ? "T" : edge > 0 ? "W" : "L";
+    const loss = (100 * odds.loss).toFixed(1);
+    const win = (100 * (1 - odds.win)).toFixed(1);
+    cell.style.backgroundColor = "#f1f1f1";
+    cell.style.backgroundImage = `${DOT_IMAGE}, linear-gradient(to right, ` +
+      `rgba(153,0,0,0.38), rgba(153,0,0,0.10) ${loss}%, transparent ${loss}%, ` +
+      `transparent ${win}%, rgba(0,100,0,0.10) ${win}%, rgba(0,100,0,0.38))`;
+    cell.style.backgroundSize = "4px 4px, 100% 100%";
+    cell.style.backgroundRepeat = "repeat, no-repeat";
+    cell.style.textAlign = "center";
+    cell.style.whiteSpace = "nowrap";
+    cell.style.fontStyle = "italic";
+    cell.style.color = OUTCOME_STYLES[outcome].color;
+    cell.style.fontWeight = OUTCOME_STYLES[outcome].weight;
+    cell.textContent = `${outcome} ${Math.round(100 * odds.win)}%`;
+    setTip(cell, title);
+  }
+
+  function renderMatchup(cell, sd) {
+    const d = cell.llafMatchup;
+    const flag = (side) => {
+      if (!side.flag) return document.createTextNode(side.name);
+      const img = document.createElement("img");
+      img.src = side.flag;
+      img.alt = side.name;
+      img.style.cssText = "height:14px;width:25px;vertical-align:middle;";
+      return img;
+    };
+    const odds = matchOdds(d.player.mu, d.opp.mu, sd);
+    const pct = (x) => `${Math.round(100 * x)}%`;
+    cell.replaceChildren(
+      flag(d.opp), ` ${d.opp.mu.toFixed(3)}⋅${d.player.mu.toFixed(3)} `, flag(d.player)
+    );
+    setTip(cell, [...d.details,
+      `${d.player.name}: ${pct(odds.win)} win, ${pct(odds.tie)} tie, ${pct(odds.loss)} loss`].join("\n"));
+    if (d.oddsCell) renderOdds(d.oddsCell, odds, d.player.mu - d.opp.mu, cell.dataset.llafTip);
+  }
+
+  const DOT_IMAGE = "radial-gradient(#d6d6d6 0.9px, transparent 1.2px)";
+  const DOT_MATRIX =
+    "background-color:#f1f1f1;" +
+    `background-image:${DOT_IMAGE};` +
+    "background-size:4px 4px;" +
+    "font-style:italic;";
+
+  // A future Rank cell shows the profile owner's rank after that match day if
+  // every match in the rundle goes to its favorite, so it agrees with the
+  // predicted record. The simulated odds of each rank are in the tooltip.
+  function renderRank(cell, result) {
+    const d = cell.llafRank;
+    const opp = `${d.oppName} is currently ranked ${d.oppRank}`;
+    cell.style.cssText += DOT_MATRIX;
+    const rank = result?.expectedRank.get(d.md);
+    if (!rank) {
+      cell.textContent = "–";
+      setTip(cell, `Expected rank needs everyone's schedules.\n${opp}`);
+      return;
+    }
+    const counts = result.rankAfter.get(d.md);
+    const likely = counts
+      .map((c, i) => [c / SIMS, i + 1])
+      .filter(([p]) => p >= 0.005)
+      .sort((x, y) => y[0] - x[0])
+      .slice(0, 5)
+      .map(([p, r]) => `${ordinal(r)}: ${Math.round(100 * p)}%`);
+    cell.textContent = String(rank);
+    setTip(cell, [`Expected rank after MD${d.md}, if every favorite wins`, "Simulated odds:", ...likely, opp].join("\n"));
+  }
+
+  function fillResults(resultsTable, standingsMap, playerTCA, playerPCAA, myId) {
+    const me = [...standingsMap.values()].find(p => p.id === myId);
     const dataRows = [...resultsTable.querySelectorAll("tbody tr")];
     let filled = 0;
+    // [W, L, T], starting from the last real record and advanced by each
+    // predicted result. Null once a match can't be predicted.
+    let running = [0, 0, 0];
 
     for (const tr of dataRows) {
       const cells = [...tr.querySelectorAll("td")];
@@ -206,6 +376,9 @@
 
       const mdNum = parseMatchDayNumber(cells[0]?.textContent || "");
       if (mdNum === null || mdNum < 2 || mdNum > 25) continue;
+
+      const actual = normalize(cells[4]?.textContent || "").match(/^(\d+)\D+(\d+)\D+(\d+)$/);
+      if (actual) running = actual.slice(1).map(Number);
 
       const resultBlank = !normalize(cells[3]?.textContent || "");
       const recordBlank = !normalize(cells[4]?.textContent || "");
@@ -232,6 +405,7 @@
 
       if (!data) {
         warn("Opponent not found in standings:", opponentDisplay);
+        running = null;
         continue;
       }
 
@@ -256,8 +430,13 @@
       // Fill cells
       if (resultBlank) {
         // Show "OEPAA / PEPAA" with three decimal places
-        cells[3].textContent = `${OEPAA.toFixed(3)}⋅${PEPAA.toFixed(3)}`;
-        cells[3].setAttribute("title", tooltip);
+        cells[3].llafMatchup = {
+          oddsCell: normalize(cells[2].textContent) ? null : cells[2],
+          opp: { mu: OEPAA, name: opponentDisplay, flag: cells[1].querySelector("img")?.getAttribute("src") || data.flag },
+          player: { mu: PEPAA, name: me?.name || "Player", flag: me?.flag },
+          details: [tooltip]
+        };
+        renderMatchup(cells[3], DEFAULT_SD);
 
         // Shade halves
         const rightGreen = PEPAA > OEPAA;
@@ -265,13 +444,337 @@
         applyHalfShade(cells[3], leftRed, rightGreen);
       }
 
-      if (recordBlank) cells[4].textContent = data.record;
-      if (rankBlank) cells[5].textContent = data.rank;
+      if (recordBlank) {
+        if (running) {
+          const edge = PEPA - OEPA;
+          running[Math.abs(edge) < 1e-9 ? 2 : edge > 0 ? 0 : 1]++;
+        }
+        cells[4].textContent = running ? running.join("-") : "–";
+        cells[4].style.cssText += DOT_MATRIX;
+        setTip(cells[4], `Expected record after MD${mdNum}\n${opponentDisplay} is currently ${data.record}`);
+      }
+      if (rankBlank) {
+        cells[5].llafRank = { md: mdNum, oppName: opponentDisplay, oppRank: data.rank };
+        renderRank(cells[5]);
+      }
+
+      // Dot the whole row, with the match day in italics like the projected cells.
+      if (resultBlank) {
+        for (const c of [cells[0], cells[1]]) {
+          c.style.backgroundColor = "#f1f1f1";
+          c.style.backgroundImage = DOT_IMAGE;
+          c.style.backgroundSize = "4px 4px";
+        }
+        cells[0].style.fontStyle = "italic";
+      }
 
       filled++;
     }
 
     log("Rows filled:", filled);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Season projection: fetch every rundle player's schedule, then Monte Carlo
+  // the remaining matches to estimate final record and final standing.
+  // ---------------------------------------------------------------------------
+
+  const SCORE_RE = /^(\d+)\((\d+|F)\)-(\d+)\((\d+|F)\)$/i;
+  const SIMS = 4000;
+
+  // Parse one player's profile HTML into [{ md, oppId, played, pf, pa }]
+  function parseSchedule(htmlText) {
+    const doc = new DOMParser().parseFromString(htmlText, "text/html");
+    const table = findResultsTable(doc);
+    if (!table) return null;
+    const out = [];
+    for (const tr of table.querySelectorAll("tbody tr")) {
+      const cells = [...tr.querySelectorAll("td")];
+      if (cells.length < 6) continue;
+      const md = parseMatchDayNumber(cells[0].textContent || "");
+      const oppId = profileId(cells[1].querySelector("a")?.getAttribute("href"));
+      if (md === null || !oppId) continue;
+      const scoreText = normalize(cells[3].textContent || "");
+      const m = scoreText.match(SCORE_RE);
+      out.push({
+        md,
+        oppId,
+        played: scoreText.length > 0,
+        pf: m ? parseInt(m[1], 10) : null,
+        pa: m ? parseInt(m[3], 10) : null
+      });
+    }
+    return out;
+  }
+
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const FETCH_GAP_MS = 300;
+  const RETRY_DELAYS_MS = [2000, 5000, 10000];
+
+  // LL answers bursts of profile requests with 403, so back off and retry.
+  async function fetchSchedule(id) {
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(`${location.origin}/profiles.php?${id}`, { credentials: "include" });
+      if (res.ok) return parseSchedule(await res.text());
+      if (![403, 429, 503].includes(res.status) || attempt >= RETRY_DELAYS_MS.length) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      await sleep(RETRY_DELAYS_MS[attempt]);
+    }
+  }
+
+  async function fetchAll(ids, onProgress) {
+    const results = new Map();
+    for (const [i, id] of ids.entries()) {
+      if (i > 0) await sleep(FETCH_GAP_MS);
+      try {
+        results.set(id, await fetchSchedule(id));
+      } catch (e) {
+        warn("Schedule fetch failed for", id, e);
+        results.set(id, null);
+      }
+      onProgress(i + 1, ids.length);
+    }
+    return results;
+  }
+
+  // Expected match points for player a against b.
+  function expectedPoints(a, b) {
+    const gp = a.w + a.l + a.t;
+    return gp > 0 ? (a.tca / gp) * b.pcaa : 0;
+  }
+
+  function randn() {
+    let u = 0;
+    while (u === 0) u = Math.random();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random());
+  }
+
+  function samplePoints(mu, sd) {
+    const p = Math.round(mu + sd * randn());
+    return p < 0 ? 0 : p > MAX_MATCH_POINTS ? MAX_MATCH_POINTS : p;
+  }
+
+  function project(standingsMap, schedules, myId) {
+    const players = [...standingsMap.values()].filter(p => p.id);
+    const byId = new Map(players.map((p, i) => [p.id, { ...p, i }]));
+
+    const future = new Map();  // dedupe: each match appears on both players' pages
+    const played = new Map();
+    for (const [id, sched] of schedules) {
+      if (!sched || !byId.has(id)) continue;
+      for (const g of sched) {
+        if (!byId.has(g.oppId)) continue;
+        const key = `${g.md}:${[id, g.oppId].sort().join("-")}`;
+        if (!g.played) {
+          if (!future.has(key)) future.set(key, { a: byId.get(id), b: byId.get(g.oppId), md: g.md });
+        } else if (g.pf !== null && !played.has(key)) {
+          played.set(key, { a: byId.get(id), b: byId.get(g.oppId), pf: g.pf, pa: g.pa });
+        }
+      }
+    }
+
+    // Calibrate noise: spread of actual points around the model's expectation.
+    let ss = 0, n = 0;
+    for (const g of played.values()) {
+      const ra = g.pf - expectedPoints(g.a, g.b);
+      const rb = g.pa - expectedPoints(g.b, g.a);
+      ss += ra * ra + rb * rb;
+      n += 2;
+    }
+    const sd = n >= 20 ? Math.max(1.5, Math.sqrt(ss / n)) : 2.8;
+
+    const matches = [...future.values()].sort((x, y) => x.md - y.md).map(g => ({
+      md: g.md, ai: g.a.i, bi: g.b.i,
+      muA: expectedPoints(g.a, g.b),
+      muB: expectedPoints(g.b, g.a)
+    }));
+
+    const N = players.length;
+    const expectedRank = new Map();
+    {
+      const pts = players.map(p => 2 * p.w + p.t), mpd = players.map(p => p.mpd);
+      const me = byId.get(myId)?.i ?? -1;
+      for (const [k, m] of matches.entries()) {
+        const a = players[m.ai], b = players[m.bi];
+        // Same favorite test as the Record column.
+        const edge = a.tca * b.pcaa - b.tca * a.pcaa;
+        if (Math.abs(edge) < 1e-9) { pts[m.ai]++; pts[m.bi]++; }
+        else {
+          const [win, lose] = edge > 0 ? [m.ai, m.bi] : [m.bi, m.ai];
+          const margin = Math.max(1, Math.round(Math.abs(m.muA - m.muB)));
+          pts[win] += 2; mpd[win] += margin; mpd[lose] -= margin;
+        }
+        if (me >= 0 && matches[k + 1]?.md !== m.md) {
+          let above = 0;
+          for (let j = 0; j < N; j++) {
+            if (pts[j] > pts[me] || (pts[j] === pts[me] && mpd[j] > mpd[me])) above++;
+          }
+          expectedRank.set(m.md, above + 1);
+        }
+      }
+    }
+    const me = byId.get(myId)?.i ?? -1;
+    const rankAfter = new Map(matches.map(m => [m.md, new Array(N).fill(0)]));
+    const basePts = players.map(p => 2 * p.w + p.t);
+    const baseMpd = players.map(p => p.mpd);
+    const rankCounts = Array.from({ length: N }, () => new Array(N).fill(0));
+    const sumW = new Array(N).fill(0), sumL = new Array(N).fill(0), sumT = new Array(N).fill(0);
+
+    for (let s = 0; s < SIMS; s++) {
+      const pts = basePts.slice(), mpd = baseMpd.slice();
+      const w = new Array(N).fill(0), l = new Array(N).fill(0), t = new Array(N).fill(0);
+      for (const [k, m] of matches.entries()) {
+        const pa = samplePoints(m.muA, sd), pb = samplePoints(m.muB, sd);
+        mpd[m.ai] += pa - pb; mpd[m.bi] += pb - pa;
+        if (pa > pb) { pts[m.ai] += 2; w[m.ai]++; l[m.bi]++; }
+        else if (pb > pa) { pts[m.bi] += 2; w[m.bi]++; l[m.ai]++; }
+        else { pts[m.ai]++; pts[m.bi]++; t[m.ai]++; t[m.bi]++; }
+        if (me >= 0 && matches[k + 1]?.md !== m.md) {
+          // Last match of this day: record where the profile owner stands.
+          let above = 0;
+          for (let j = 0; j < N; j++) {
+            if (pts[j] > pts[me] || (pts[j] === pts[me] && mpd[j] > mpd[me])) above++;
+          }
+          rankAfter.get(m.md)[above]++;
+        }
+      }
+      const order = players.map((_, i) => i).sort((x, y) =>
+        (pts[y] - pts[x]) || (mpd[y] - mpd[x]) || (Math.random() - 0.5));
+      order.forEach((pi, pos) => rankCounts[pi][pos]++);
+      for (let i = 0; i < N; i++) { sumW[i] += w[i]; sumL[i] += l[i]; sumT[i] += t[i]; }
+    }
+
+    const quantile = (counts, q) => {
+      let acc = 0;
+      for (let i = 0; i < counts.length; i++) { acc += counts[i]; if (acc / SIMS >= q) return i + 1; }
+      return counts.length;
+    };
+
+    const rows = players.map((p, i) => {
+      const counts = rankCounts[i];
+      const meanRank = counts.reduce((a, c, k) => a + c * (k + 1), 0) / SIMS;
+      return {
+        id: p.id, name: p.name, counts, meanRank,
+        median: quantile(counts, 0.5), lo: quantile(counts, 0.1), hi: quantile(counts, 0.9),
+        w: p.w + sumW[i] / SIMS, l: p.l + sumL[i] / SIMS, t: p.t + sumT[i] / SIMS
+      };
+    }).sort((a, b) => a.meanRank - b.meanRank);
+
+    return { rows, rankAfter, expectedRank, sd, remaining: matches.length, calibrationN: n };
+  }
+
+  const ordinal = (n) => {
+    const v = n % 100;
+    return n + (["th", "st", "nd", "rd"][(v - 20) % 10] || ["th", "st", "nd", "rd"][v] || "th");
+  };
+  const f1 = (x) => x.toFixed(1);
+
+  function renderProjection(box, result, myId) {
+    const me = result.rows.find(r => r.id === myId);
+    if (!me) { box.textContent = "Could not find this player in the rundle standings."; return; }
+    const max = Math.max(...me.counts);
+    const bars = me.counts.map((c, i) =>
+      `<div title="${ordinal(i + 1)}: ${(100 * c / SIMS).toFixed(1)}%" style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch;height:48px">` +
+      `<div style="height:${Math.round(44 * c / max)}px;background:${i + 1 >= me.lo && i + 1 <= me.hi ? "#4a7" : "#bcd"}"></div>` +
+      `<div style="font-size:9px;text-align:center;color:#666">${i + 1}</div></div>`).join("");
+    const table = result.rows.map(r =>
+      `<tr${r.id === myId ? ' style="font-weight:bold;background:#ffc"' : ""}>` +
+      `<td>${f1(r.meanRank)}</td><td style="text-align:left">${r.name}</td>` +
+      `<td>${f1(r.w)}-${f1(r.l)}-${f1(r.t)}</td><td>${ordinal(r.lo)}–${ordinal(r.hi)}</td></tr>`).join("");
+    box.innerHTML =
+      `<div style="font-size:14px"><b>Projected final record:</b> ${f1(me.w)}-${f1(me.l)}-${f1(me.t)} (W-L-T)</div>` +
+      `<div style="font-size:14px"><b>Projected final standing:</b> ${ordinal(me.median)} (80% range ${ordinal(me.lo)}–${ordinal(me.hi)}, average ${f1(me.meanRank)})</div>` +
+      `<div style="display:flex;gap:1px;margin:8px 0;max-width:520px">${bars}</div>` +
+      `<details><summary style="cursor:pointer">Projected rundle (${result.rows.length} players)</summary>` +
+      `<table class="std" style="margin-top:6px"><thead><tr><td>Avg rank</td><td>Player</td><td>Final W-L-T</td><td>80% range</td></tr></thead><tbody>${table}</tbody></table></details>` +
+      `<div style="font-size:11px;color:#666;margin-top:6px">${result.remaining} remaining matches simulated ${SIMS.toLocaleString()}× ` +
+      `(score spread ±${result.sd.toFixed(1)} pts calibrated on ${result.calibrationN / 2} played matches). ` +
+      `A projection from current stats, not a prediction of any individual result.</div>`;
+  }
+
+  // Schedules only change when a match day is scored, so cache them until the
+  // standings move. Keeps auto-loading from hammering LL.
+  const CACHE_KEY = "llaf-schedules";
+
+  function cacheStamp(standingsMap) {
+    return [...standingsMap.values()]
+      .map(p => `${p.id}:${p.w}-${p.l}-${p.t}`).sort().join("|");
+  }
+
+  function readCache(stamp) {
+    try {
+      const c = JSON.parse(localStorage.getItem(CACHE_KEY));
+      return c?.stamp === stamp ? new Map(c.schedules) : null;
+    } catch { return null; }
+  }
+
+  function writeCache(stamp, schedules) {
+    if ([...schedules.values()].some(v => !v)) return; // don't keep partial loads
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ stamp, schedules: [...schedules] }));
+    } catch (e) { warn("Could not cache schedules:", e); }
+  }
+
+  function addProjectionUI(resultsTable, standingsMap, myId) {
+    if (!myId || document.getElementById("llaf-projection")) return;
+    const wrap = document.createElement("div");
+    wrap.id = "llaf-projection";
+    wrap.style.cssText = "margin:8px 0;padding:8px;border:1px solid #ccc;border-radius:4px;";
+    const btn = document.createElement("button");
+    btn.textContent = "Project final record & standing";
+    btn.title = "Fetches every player's profile in this rundle (~25 requests) and simulates the rest of the season";
+    const out = document.createElement("div");
+    out.style.marginTop = "6px";
+    wrap.append(btn);
+    // Only shown if the LL Best Ball extension is installed; it handles the click.
+    if (document.documentElement.dataset.llBestBall) {
+      const bestBall = document.createElement("a");
+      bestBall.href = "#";
+      bestBall.textContent = "⛳ Best Ball";
+      bestBall.dataset.llBestBallOpen = "";
+      bestBall.style.marginLeft = "12px";
+      wrap.append(bestBall);
+    }
+    wrap.append(out);
+    resultsTable.parentNode.insertBefore(wrap, resultsTable);
+
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const ids = [...standingsMap.values()].map(p => p.id).filter(Boolean);
+        const stamp = cacheStamp(standingsMap);
+        let schedules = readCache(stamp);
+        if (!schedules) {
+          schedules = await fetchAll(ids, (d, t) => { out.textContent = `Fetching schedules… ${d}/${t}`; });
+          writeCache(stamp, schedules);
+        }
+        out.textContent = "Simulating…";
+        await new Promise(r => setTimeout(r)); // let the message paint
+        const result = project(standingsMap, schedules, myId);
+        renderProjection(out, result, myId);
+        for (const cell of resultsTable.querySelectorAll("td")) {
+          if (cell.llafMatchup) renderMatchup(cell, result.sd);
+          if (cell.llafRank) renderRank(cell, result);
+        }
+        const missing = [...standingsMap.values()].filter(p => p.id && !schedules.get(p.id));
+        if (missing.length) {
+          const note = document.createElement("div");
+          note.style.cssText = "margin-top:6px;color:#a00";
+          note.textContent = `Couldn't load ${missing.length} schedule(s): ${missing.map(p => p.name).join(", ")}. The projection may be missing matches; try re-running in a minute.`;
+          out.prepend(note);
+        }
+      } catch (e) {
+        error("Projection failed:", e);
+        out.textContent = "Projection failed — see console.";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Re-run projection";
+      }
+    });
+
+    // Expected ranks need the projection, so run it if anything is upcoming.
+    if ([...resultsTable.querySelectorAll("td")].some(c => c.llafRank)) btn.click();
   }
 
   async function run() {
@@ -293,7 +796,9 @@
       const standingsMap = parseStandings(htmlText);
       if (!standingsMap) return;
 
-      fillResults(resultsTable, standingsMap, playerTCA, playerPCAA);
+      fillResults(resultsTable, standingsMap, playerTCA, playerPCAA, (q.match(/^(\d+)/) || [])[1]);
+      installTooltips(resultsTable);
+      addProjectionUI(resultsTable, standingsMap, (q.match(/^(\d+)/) || [])[1]);
     } catch (e) {
       error("Failed:", e);
     }
