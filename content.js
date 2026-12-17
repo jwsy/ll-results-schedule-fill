@@ -120,7 +120,8 @@
         t: headers.indexOf("T"),
         tca: headers.indexOf("TCA"),
         pcaa: headers.indexOf("PCAA"),
-        mpd: headers.indexOf("MPD")
+        mpd: headers.indexOf("MPD"),
+        q: headers.indexOf("Q%")
       };
       const hasEssentials = idx.player >= 0 && idx.w >= 0 && idx.l >= 0 && idx.t >= 0 && idx.tca >= 0 && idx.pcaa >= 0;
       if (!hasEssentials) continue;
@@ -134,7 +135,8 @@
         t: idx.t,
         tca: idx.tca,
         pcaa: idx.pcaa,
-        mpd: idx.mpd
+        mpd: idx.mpd,
+        q: idx.q
       };
       break;
     }
@@ -175,9 +177,11 @@
       const mpd = col.mpd >= 0
         ? parseInt(clean(cells[col.mpd]?.textContent || "").replace(/[−–]/g, "-"), 10)
         : NaN;
+      const q = col.q >= 0 ? parseFloat(clean(cells[col.q]?.textContent || "")) : NaN;
       const id = profileId(playerCell?.querySelector("a")?.getAttribute("href"));
       const payload = {
         id, name: playerName, flag: playerCell?.querySelector("img")?.getAttribute("src") || null, tca, pcaa, w, l, t, record,
+        q: Number.isNaN(q) ? null : q,
         mpd: Number.isNaN(mpd) ? 0 : mpd,
         rank: rankText || String(idx + 1)
       };
@@ -208,6 +212,29 @@
     cell.style.backgroundImage = `${DOT_IMAGE}, linear-gradient(to right, ${leftColor} 50%, ${rightColor} 50%)`;
     cell.style.backgroundSize = "4px 4px, 100% 100%";
     cell.style.backgroundRepeat = "repeat, no-repeat";
+  }
+
+  // Matches whose expected scores are within this many points count as ties.
+  // Configurable from the projection box and kept in localStorage.
+  const TIE_KEY = "llaf-tie-tolerance";
+  const DEFAULT_TIE_TOLERANCE = 0.5;
+  function readTieTolerance() {
+    const v = parseFloat(localStorage.getItem(TIE_KEY));
+    return Number.isFinite(v) && v >= 0 ? v : DEFAULT_TIE_TOLERANCE;
+  }
+  const TIE_TOLERANCE = readTieTolerance();
+  const isTie = (edge) => Math.abs(edge) <= TIE_TOLERANCE;
+
+  // Questions per match.
+  const QUESTIONS = 6;
+
+  // Expected correct answers per match. Uses question percentage (Q%) from the
+  // expanded standings, which excludes forfeited matches; TCA / games played
+  // would count a forfeit as a match with no correct answers.
+  function correctPerMatch(p) {
+    if (p.q != null) return QUESTIONS * p.q;
+    const gp = p.w + p.l + p.t;
+    return gp > 0 ? p.tca / gp : 0;
   }
 
   // Typical game-to-game spread of match points; replaced by the calibrated
@@ -293,7 +320,7 @@
   // for the chance of losing, W green fills from the right for the chance of
   // winning, and the gap between them is the chance of a tie.
   function renderOdds(cell, odds, edge, title) {
-    const outcome = Math.abs(edge) < 1e-9 ? "T" : edge > 0 ? "W" : "L";
+    const outcome = isTie(edge) ? "T" : edge > 0 ? "W" : "L";
     const loss = (100 * odds.loss).toFixed(1);
     const win = (100 * (1 - odds.win)).toFixed(1);
     cell.style.backgroundColor = "#f1f1f1";
@@ -362,8 +389,9 @@
     setTip(cell, [`Expected rank after MD${d.md}, if every favorite wins`, "Simulated odds:", ...likely, opp].join("\n"));
   }
 
-  function fillResults(resultsTable, standingsMap, playerTCA, playerPCAA, myId) {
+  function fillResults(resultsTable, standingsMap, myId) {
     const me = [...standingsMap.values()].find(p => p.id === myId);
+    if (!me) { warn("Profile owner not found in standings"); return; }
     const dataRows = [...resultsTable.querySelectorAll("tbody tr")];
     let filled = 0;
     // [W, L, T], starting from the last real record and advanced by each
@@ -409,22 +437,16 @@
         continue;
       }
 
-      // Games played from opponent record
-      const gamesPlayed = data.w + data.l + data.t;
+      // Expected points: correct answers per match (from Q%) times the points
+      // the other side concedes per correct answer.
+      const PEPAA = correctPerMatch(me) * data.pcaa;
+      const OEPAA = correctPerMatch(data) * me.pcaa;
 
-      // Renamed variables and calculations
-      const PEPA = playerTCA * data.pcaa;
-      const OEPA = data.tca * playerPCAA;
-
-      const PEPAA = gamesPlayed > 0 ? PEPA / gamesPlayed : 0;
-      const OEPAA = gamesPlayed > 0 ? OEPA / gamesPlayed : 0;
-
-      // Tooltip on Result cell
       const tooltip = [
-        `Opponent: TCA=${data.tca}, PCAA=${data.pcaa}`,
-        `Player: TCA=${playerTCA}, PCAA=${playerPCAA}`,
-        `PEPA=${PEPA.toFixed(3)}, OEPA=${OEPA.toFixed(3)}`,
-        `PEPAA=${PEPAA.toFixed(3)}, OEPAA=${OEPAA.toFixed(3)} (games=${gamesPlayed})`
+        `Opponent: Q%=${data.q ?? "n/a"}, PCAA=${data.pcaa}`,
+        `Player: Q%=${me.q ?? "n/a"}, PCAA=${me.pcaa}`,
+        `Expected correct per match: ${correctPerMatch(data).toFixed(2)} vs ${correctPerMatch(me).toFixed(2)}`,
+        `Tie if within ${TIE_TOLERANCE} pts`
       ].join("\n");
 
       // Fill cells
@@ -439,15 +461,15 @@
         renderMatchup(cells[3], DEFAULT_SD);
 
         // Shade halves
-        const rightGreen = PEPAA > OEPAA;
-        const leftRed = OEPAA > PEPAA;
+        const rightGreen = !isTie(PEPAA - OEPAA) && PEPAA > OEPAA;
+        const leftRed = !isTie(PEPAA - OEPAA) && OEPAA > PEPAA;
         applyHalfShade(cells[3], leftRed, rightGreen);
       }
 
       if (recordBlank) {
         if (running) {
-          const edge = PEPA - OEPA;
-          running[Math.abs(edge) < 1e-9 ? 2 : edge > 0 ? 0 : 1]++;
+          const edge = PEPAA - OEPAA;
+          running[isTie(edge) ? 2 : edge > 0 ? 0 : 1]++;
         }
         cells[4].textContent = running ? running.join("-") : "–";
         cells[4].style.cssText += DOT_MATRIX;
@@ -540,8 +562,7 @@
 
   // Expected match points for player a against b.
   function expectedPoints(a, b) {
-    const gp = a.w + a.l + a.t;
-    return gp > 0 ? (a.tca / gp) * b.pcaa : 0;
+    return correctPerMatch(a) * b.pcaa;
   }
 
   function randn() {
@@ -598,8 +619,8 @@
       for (const [k, m] of matches.entries()) {
         const a = players[m.ai], b = players[m.bi];
         // Same favorite test as the Record column.
-        const edge = a.tca * b.pcaa - b.tca * a.pcaa;
-        if (Math.abs(edge) < 1e-9) { pts[m.ai]++; pts[m.bi]++; }
+        const edge = m.muA - m.muB;
+        if (isTie(edge)) { pts[m.ai]++; pts[m.bi]++; }
         else {
           const [win, lose] = edge > 0 ? [m.ai, m.bi] : [m.bi, m.ai];
           const margin = Math.max(1, Math.round(Math.abs(m.muA - m.muB)));
@@ -736,6 +757,24 @@
       bestBall.style.marginLeft = "12px";
       wrap.append(bestBall);
     }
+    const tol = document.createElement("label");
+    tol.style.cssText = "margin-left:12px;font-size:12px";
+    tol.title = "Matches whose expected scores are this close count as ties in the projected record and rank. Reloads the page.";
+    tol.append("Tie tolerance (pts) ");
+    const tolInput = document.createElement("input");
+    tolInput.type = "number";
+    tolInput.min = "0";
+    tolInput.step = "0.1";
+    tolInput.value = String(TIE_TOLERANCE);
+    tolInput.style.width = "4em";
+    tolInput.addEventListener("change", () => {
+      const v = parseFloat(tolInput.value);
+      if (!Number.isFinite(v) || v < 0) { tolInput.value = String(TIE_TOLERANCE); return; }
+      localStorage.setItem(TIE_KEY, String(v));
+      location.reload();
+    });
+    tol.append(tolInput);
+    wrap.append(tol);
     wrap.append(out);
     resultsTable.parentNode.insertBefore(wrap, resultsTable);
 
@@ -786,7 +825,8 @@
       if (!resultsTable) { warn("Results table not found"); return; }
       if (!seasonData?.rundleHref) { warn("Rundle link not found"); return; }
 
-      const { rundleHref, playerTCA, playerPCAA } = seasonData;
+      // Expanded standings carry Q% (and exclude forfeits), unlike the plain page.
+      const rundleHref = seasonData.rundleHref.replace("standings.php", "standings_ex.php");
 
       const res = await fetch(rundleHref, { credentials: "include" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -796,7 +836,7 @@
       const standingsMap = parseStandings(htmlText);
       if (!standingsMap) return;
 
-      fillResults(resultsTable, standingsMap, playerTCA, playerPCAA, (q.match(/^(\d+)/) || [])[1]);
+      fillResults(resultsTable, standingsMap, (q.match(/^(\d+)/) || [])[1]);
       installTooltips(resultsTable);
       addProjectionUI(resultsTable, standingsMap, (q.match(/^(\d+)/) || [])[1]);
     } catch (e) {

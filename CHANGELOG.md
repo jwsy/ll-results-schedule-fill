@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 - 2026-12-18
+
+### Changed
+- **Projections use question percentage (Q%) instead of TCA.** TCA is skewed by forfeits, which count as matches with no correct answers. Expected points are now Q% × 6 × the opponent's PCAA. Standings come from the expanded standings page, which has Q%; if it's missing, the old TCA-per-game estimate is the fallback.
+
+### Added
+- **Tie tolerance.** Matches whose expected scores are within a set number of points (default 0.5) count as ties in the projected outcome, record and rank. Change it from the projection box; the page reloads to apply it.
+
 ## 1.0.1 - 2026-12-16
 
 ### Added
